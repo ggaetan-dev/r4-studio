@@ -32,6 +32,14 @@ input[type=range]{width:100%;accent-color:var(--acc)}
 #panel label{display:inline-flex;gap:6px;align-items:center;margin:4px 8px 4px 0}
 #msg{width:100%;font-size:13px;opacity:.7}
 [hidden]{display:none!important}
+
+#nav{display:flex;gap:6px;overflow-x:auto;padding:0 12px 8px}
+#nav button{white-space:nowrap;flex:none}
+@media(min-width:800px){body{padding-left:200px}#nav{position:fixed;left:0;top:0;bottom:0;width:200px;flex-direction:column;background:var(--soft);padding:16px 10px}#nav button{text-align:left;background:none}#nav button.on{background:var(--acc)}#panel{left:200px}}
+#lib{width:min(640px,94vw);max-height:85vh;border:0;border-radius:20px;background:var(--bg);color:var(--ink);padding:18px}
+#grille{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
+#grille button{text-align:left;border-radius:14px}#grille h3{grid-column:1/-1;margin:10px 0 0;font-size:15px}
+table{width:100%;text-align:left;font-size:14px}
 </style>
 </head>
 <body>
@@ -39,10 +47,11 @@ input[type=range]{width:100%;accent-color:var(--acc)}
   <b>R4 Studio</b>
   <button id="bBle">Connecter</button>
   <button id="bEdit">Modifier</button>
-  <button id="bRules">Alertes</button>
-  <button id="bOpt">Réglages</button>
+  <button id="bAdd">+ Widget</button>
   <span id="msg">Déconnecté</span>
 </header>
+<nav id="nav"></nav>
+<dialog id="lib"></dialog>
 <main id="zone"></main>
 <div id="panel" hidden></div>
 
@@ -68,6 +77,96 @@ let pont = lire('r4s_pont', {url:'', cle:''});   // jamais exporté
 const val = {};                                  // dernière valeur par broche
 let edition = false, choisi = null;
 
+
+/* ---------- Tableaux de bord ---------- */
+let projets = lire('r4s_p', null) || [{nom:'Mon salon', L:360, ws}];
+let actif = 0; ws = projets[0].ws;
+const tous = () => projets.flatMap(p => p.ws);
+const sauver = () => garder('r4s_p', projets);
+const journal = [];
+const noter = t => { journal.unshift(new Date().toLocaleTimeString('fr-FR') + '  ' + t); journal.length = Math.min(journal.length, 30) };
+let appui = false;
+function ouvrir(i){ actif = i; ws = projets[i].ws; choisi = null; $('panel').hidden = true; menu(); dessiner(); ws.filter(w => w.t === 'courbe').forEach(chargerHist); if (edition) panneauWidget() }
+function menu(){
+  $('nav').replaceChildren(
+    ...projets.map((p, i) => el('button', {textContent:p.nom, className:i === actif ? 'on' : '', onclick:() => ouvrir(i)})),
+    el('button', {textContent:'+ Tableau', onclick:() => { projets.push({nom:'Tableau ' + (projets.length + 1), L:360, ws:[]}); sauver(); ouvrir(projets.length - 1) }}),
+    el('button', {textContent:'Alertes', onclick:panneauRegles}),
+    el('button', {textContent:'Réglages', onclick:panneauOptions}),
+    el('button', {textContent:'Fermer le panneau', onclick:() => $('panel').hidden = true}));
+}
+
+/* ---------- Registre des widgets : ajouter un widget = ajouter une entrée ---------- */
+const titre = w => el('small', {textContent:w.titre});
+const num = w => Number(val[w.pin] ?? w.min ?? 0);
+const part = w => { const a = +(w.min ?? 0), b = +(w.max ?? 100); return Math.max(0, Math.min(1, (num(w) - a) / (b - a || 1))) };
+const cmd = (w, v) => { envoyer(w.pin, v); noter(`${w.pin} ← ${v}`); dessiner(w.pin) };
+const svgDe = html => { const d = el('div'); d.innerHTML = html; return d };
+const R = {
+  bouton:{nom:'Bouton marche/arrêt', cat:'Contrôles', l:90, d:w => [titre(w), el('button', {className:'rond' + (val[w.pin] === '1' ? ' on' : ''), textContent:val[w.pin] === '1' ? 'On' : 'Off', onclick:() => cmd(w, val[w.pin] === '1' ? 0 : 1)})]},
+  poussoir:{nom:'Bouton poussoir', cat:'Contrôles', l:90, d:w => {
+    const b = el('button', {className:'rond', textContent:'Appui'});
+    b.onpointerdown = e => { if (edition) return; appui = true; b.setPointerCapture(e.pointerId); b.classList.add('on'); envoyer(w.pin, 1) };
+    b.onpointerup = b.onpointercancel = () => { if (!appui) return; appui = false; b.classList.remove('on'); envoyer(w.pin, 0) };
+    return [titre(w), b] }},
+  curseur:{nom:'Curseur', cat:'Contrôles', d:w => [titre(w), el('input', {type:'range', min:w.min ?? 0, max:w.max ?? 100, value:num(w), onchange:e => cmd(w, e.target.value)})]},
+  choix:{nom:'Sélecteur de mode', cat:'Contrôles', l:260, d:w => [titre(w), el('div', {className:'seg'}, ...String(w.choix || 'A,B').split(',').map((c, i) => el('button', {textContent:c, className:Number(val[w.pin] || 0) === i ? 'on' : '', onclick:() => cmd(w, i)})))]},
+  couleur:{nom:'Couleur RGB', cat:'Contrôles', d:w => [titre(w), el('input', {type:'color', value:'#2f62e8', onchange:e => cmd(w, e.target.value.slice(1).match(/../g).map(h => parseInt(h, 16)).join(','))})]},
+  saisie:{nom:'Envoi de texte', cat:'Contrôles', d:w => [titre(w), el('input', {type:'text', maxLength:32, placeholder:'Écrire puis Entrée', onchange:e => cmd(w, e.target.value)})]},
+  valeur:{nom:'Valeur', cat:'Mesures', d:w => [titre(w), el('div', {className:'big', textContent:(val[w.pin] ?? '--') + ' ' + (w.unit || '')})]},
+  jauge:{nom:'Jauge en arc', cat:'Mesures', d:w => {
+    const g = svgDe(`<svg viewBox="0 0 200 180"><g fill="none" stroke-width="12" stroke-linecap="round"><path pathLength="100" d="M43 157A80 80 0 1 1 157 157" stroke="var(--soft)"/><path pathLength="100" d="M43 157A80 80 0 1 1 157 157" stroke="var(--acc)" stroke-dasharray="${part(w)*100} 200"/></g><text x="100" y="112" text-anchor="middle" font-size="36" fill="var(--ink)"></text></svg>`);
+    g.querySelector('text').textContent = num(w) + (w.unit || ''); return [titre(w), g] }},
+  niveau:{nom:'Barre de niveau', cat:'Mesures', d:w => [titre(w), el('div', {className:'bar'}, el('i', {style:`width:${part(w)*100}%`})), el('div', {textContent:num(w) + ' ' + (w.unit || '')})]},
+  voyant:{nom:'Voyant LED', cat:'Mesures', l:80, d:w => [titre(w), el('div', {className:'rond' + (num(w) > 0 ? ' on' : ''), style:num(w) > 0 ? '' : 'background:var(--soft)'})]},
+  courbe:{nom:'Courbe et CSV', cat:'Graphiques', l:320, d:w => {
+    const p = hist[w.pin] || [], a = Math.min(...p), b = Math.max(...p);
+    const pts = p.map((y, i) => `${i*300/Math.max(1, p.length-1)},${95 - (y-a)/(b-a || 1)*90}`).join(' ');
+    return [titre(w), svgDe(`<svg viewBox="0 0 300 100"><polyline points="${pts}" fill="none" stroke="var(--acc)" stroke-width="2"/></svg>`), el('div', {textContent:p.length ? `${p.at(-1)} ${w.unit || ''}` : 'En attente de mesures'}), el('button', {textContent:'Exporter en CSV', onclick:() => csv(w.pin)})] }},
+  tableau:{nom:'Tableau des broches', cat:'Suivi', l:240, tout:true, d:w => [titre(w), el('table', {}, ...Object.entries(val).map(([k, v]) => el('tr', {}, el('td', {textContent:k}), el('td', {textContent:v}))))]},
+  journal:{nom:'Derniers événements', cat:'Suivi', l:300, tout:true, d:w => [titre(w), ...journal.slice(0, 5).map(t => el('div', {textContent:t}))]},
+  texte:{nom:'Texte', cat:'Décor', sans:true, l:320, d:w => [el('div', {textContent:(w.pin && val[w.pin] !== undefined) ? val[w.pin] : w.titre, style:`font-size:${w.taille || 26}px;font-weight:600;white-space:pre-wrap`})]},
+  image:{nom:'Image', cat:'Décor', sans:true, d:w => [w.src ? el('img', {src:w.src, alt:w.titre, draggable:false}) : el('div', {textContent:'Image : touchez « Modifier » pour en choisir une'})]}
+};
+
+function dessiner(pin){
+  const z = $('zone');
+  if (appui) return;
+  if (!pin) z.replaceChildren();
+  ws.forEach((w, i) => {
+    let d = z.children[i];
+    if (pin && w.pin !== pin && !R[w.t]?.tout) return;
+    if (!d) { d = el('div'); z.append(d); glisser(d, i) }
+    d.className = 'w' + (edition && choisi === i ? ' sel' : '');
+    d.style.cssText = `left:${w.x}px;top:${w.y}px;width:${w.w}px`;
+    d.replaceChildren(el('div', {className:'c'}, ...(R[w.t]?.d(w) || [])));
+  });
+  adapter();
+}
+const L = () => projets[actif].L;
+const echelle = () => Math.min(1.6, (innerWidth - (innerWidth >= 800 ? 216 : 16)) / L());
+function adapter(){
+  const z = $('zone'), k = echelle();
+  z.style.width = L() + 'px'; z.style.transformOrigin = 'top left';
+  z.style.marginLeft = Math.max(8, (document.body.clientWidth - (innerWidth >= 800 ? 200 : 0) - L()*k) / 2) + 'px';
+  z.style.transform = `scale(${k})`;
+  z.style.height = Math.max(500, ...ws.map(w => w.y + 260)) + 'px';
+}
+addEventListener('resize', adapter);
+
+/* ---------- Bibliothèque de widgets ---------- */
+function bibliotheque(){
+  const g = el('div', {id:'grille'});
+  const remplir = q => g.replaceChildren(...[...new Set(Object.values(R).map(r => r.cat))].flatMap(cat => {
+    const liste = Object.entries(R).filter(([, r]) => r.cat === cat && r.nom.toLowerCase().includes(q.toLowerCase()));
+    return liste.length ? [el('h3', {textContent:cat}), ...liste.map(([t, r]) => el('button', {textContent:r.nom, onclick:() => {
+      choisi = ws.push({t, x:10, y:scrollY | 0, w:r.l || 200, pin:r.sans || r.tout ? '' : 'V1', titre:r.nom}) - 1;
+      const n = choisi; $('lib').close(); if (!edition) $('bEdit').click(); choisi = n; maj(); panneauWidget() }}))] : [];
+  }));
+  const q = el('input', {type:'text', placeholder:'Rechercher un widget', oninput:e => remplir(e.target.value)});
+  $('lib').replaceChildren(q, ' ', el('button', {textContent:'Fermer', onclick:() => $('lib').close()}), g);
+  remplir(''); $('lib').showModal();
+}
 /* ---------- Historique des courbes (IndexedDB, sans limite fixée) ---------- */
 let db; const hist = {};
 const ouverture = indexedDB.open('r4studio', 1);
@@ -90,7 +189,7 @@ async function connecter(){
     const tx = await s.getCharacteristic(UUID(3));
     await tx.startNotifications();
     tx.oncharacteristicvaluechanged = e => recevoir(new TextDecoder().decode(e.target.value).trim());
-    dire('Connecté'); $('bBle').textContent = 'Déconnecter';
+    dire('Connecté'); noter('Carte connectée'); $('bBle').textContent = 'Déconnecter';
     navigator.wakeLock?.request('screen').catch(() => {});  // garde l'écran allumé
   } catch (e) { dire('Connexion impossible : ' + e.message) }
 }
@@ -104,7 +203,7 @@ function recevoir(trame){
   const i = trame.indexOf(':'); if (i < 0) return;
   const pin = trame.slice(0, i), v = trame.slice(i + 1), n = Number(v);
   val[pin] = v;
-  if (Number.isFinite(n) && ws.some(w => w.t === 'courbe' && w.pin === pin)) {
+  if (Number.isFinite(n) && tous().some(w => w.t === 'courbe' && w.pin === pin)) {
     db?.transaction('pts','readwrite').objectStore('pts').add({pin, v:n, t:Date.now()});
     (hist[pin] ||= []).push(n); if (hist[pin].length > 100) hist[pin].shift();
   }
@@ -121,6 +220,7 @@ function verifier(pin, n){
   }
 }
 async function agir(r, n){
+  noter(`Alerte ${r.pin} = ${n}`);
   const texte = `${r.pin} = ${n} (seuil ${r.op} ${r.seuil})`;
   if (r.type === 'notif') {
     const reg = await navigator.serviceWorker?.getRegistration();
@@ -134,52 +234,6 @@ async function agir(r, n){
   } catch { dire('E-mail non confirmé : vérifiez l’URL du pont') }
 }
 
-/* ---------- Widgets ---------- */
-function contenu(w){
-  const v = val[w.pin], n = Number(v ?? w.min ?? 0), min = +(w.min ?? 0), max = +(w.max ?? 100);
-  const part = Math.max(0, Math.min(1, (n - min) / (max - min || 1))), u = w.unit || '';
-  const titre = el('small', {textContent:w.titre});
-  const box = el('div', {className:'c'});
-  if (w.t === 'texte') box.append(el('div', {textContent: (w.pin && v !== undefined) ? v : w.titre, style:`font-size:${w.taille||26}px;font-weight:600;white-space:pre-wrap`}));
-  else if (w.t === 'image') box.append(w.src ? el('img', {src:w.src, alt:w.titre, draggable:false}) : el('div', {textContent:'Image : touchez « Modifier » pour en choisir une'}));
-  else if (w.t === 'bouton') box.append(titre, el('button', {className:'rond' + (v === '1' ? ' on' : ''), textContent:v === '1' ? 'On' : 'Off', onclick:() => { envoyer(w.pin, val[w.pin] === '1' ? 0 : 1); dessiner(w.pin) }}));
-  else if (w.t === 'curseur') box.append(titre, el('input', {type:'range', min, max, value:n, onchange:e => envoyer(w.pin, e.target.value)}));
-  else if (w.t === 'valeur') box.append(titre, el('div', {className:'big', textContent:(v ?? '--') + ' ' + u}));
-  else if (w.t === 'niveau') { box.append(titre, el('div', {className:'bar'}, el('i', {style:`width:${part*100}%`})), el('div', {textContent:n + ' ' + u})) }
-  else if (w.t === 'choix') box.append(titre, el('div', {className:'seg'}, ...String(w.choix || 'A,B').split(',').map((c, i) => el('button', {textContent:c, className:Number(v||0) === i ? 'on' : '', onclick:() => { envoyer(w.pin, i); dessiner(w.pin) }}))));
-  else if (w.t === 'couleur') box.append(titre, el('input', {type:'color', value:'#2f62e8', onchange:e => envoyer(w.pin, e.target.value.slice(1).match(/../g).map(h => parseInt(h,16)).join(','))}));
-  else if (w.t === 'jauge') {
-    box.innerHTML = `<svg viewBox="0 0 200 180"><g fill="none" stroke-width="12" stroke-linecap="round"><path pathLength="100" d="M43 157A80 80 0 1 1 157 157" stroke="var(--soft)"/><path pathLength="100" d="M43 157A80 80 0 1 1 157 157" stroke="var(--acc)" stroke-dasharray="${part*100} 200"/></g><text x="100" y="112" text-anchor="middle" font-size="36" fill="var(--ink)"></text></svg>`;
-    box.querySelector('text').textContent = n + u; box.prepend(titre);
-  }
-  else if (w.t === 'courbe') {
-    const p = hist[w.pin] || [], a = Math.min(...p), b = Math.max(...p);
-    const pts = p.map((y, i) => `${i*300/Math.max(1,p.length-1)},${95 - (y-a)/(b-a||1)*90}`).join(' ');
-    const svg = el('div'); svg.innerHTML = `<svg viewBox="0 0 300 100"><polyline points="${pts}" fill="none" stroke="var(--acc)" stroke-width="2"/></svg>`;
-    box.append(titre, svg, el('div', {textContent: p.length ? `${p.at(-1)} ${u}` : 'En attente de mesures'}), el('button', {textContent:'Exporter en CSV', onclick:() => csv(w.pin)}));
-  }
-  return box;
-}
-function dessiner(pin){
-  const z = $('zone');
-  if (!pin) z.replaceChildren();
-  ws.forEach((w, i) => {
-    let d = z.children[i];
-    if (pin && w.pin !== pin) return;
-    if (!d) { d = el('div'); z.append(d); glisser(d, i) }
-    d.className = 'w' + (edition && choisi === i ? ' sel' : '');
-    d.style.cssText = `left:${w.x}px;top:${w.y}px;width:${w.w}px`;
-    d.replaceChildren(contenu(w));
-  });
-  adapter();
-}
-function adapter(){
-  const z = $('zone'), s = Math.min(1.6, (innerWidth - 16) / 360);
-  z.style.transform = `scale(${s})`;
-  z.style.height = Math.max(500, ...ws.map(w => w.y + 260)) + 'px';
-}
-addEventListener('resize', adapter);
-
 // Déplacement libre au doigt ou à la souris, en mode Modifier
 function glisser(d, i){
   d.onpointerdown = e => {
@@ -187,11 +241,11 @@ function glisser(d, i){
     d.setPointerCapture(e.pointerId);
     const w = ws[i], s = Math.min(1.6, (innerWidth - 16) / 360), x0 = w.x, y0 = w.y, px = e.clientX, py = e.clientY;
     d.onpointermove = m => {
-      w.x = Math.round(Math.max(0, Math.min(360 - w.w, x0 + (m.clientX - px)/s)));
+      w.x = Math.round(Math.max(0, Math.min(L() - w.w, x0 + (m.clientX - px)/s)));
       w.y = Math.round(Math.max(0, y0 + (m.clientY - py)/s));
       d.style.left = w.x + 'px'; d.style.top = w.y + 'px';
     };
-    d.onpointerup = () => { d.onpointermove = null; garder('r4s_w', ws); choisi = i; dessiner(); panneauWidget() };
+    d.onpointerup = () => { d.onpointermove = null; sauver(); choisi = i; dessiner(); panneauWidget() };
   };
 }
 
@@ -209,13 +263,16 @@ function liste(nom, obj, cle, options, apres){
 }
 const PINS = ['', ...Array.from({length:16}, (_, i) => 'V' + (i + 1))];
 const panneau = (...e) => { $('panel').replaceChildren(...e); $('panel').hidden = false };
-const maj = () => { ws.forEach(w => w.w = Math.max(40, Math.min(360, w.w))); garder('r4s_w', ws); dessiner(); ws.filter(w => w.t === 'courbe').forEach(chargerHist) };
+const maj = () => { ws.forEach(w => w.w = Math.max(40, Math.min(L(), w.w))); sauver(); dessiner(); ws.filter(w => w.t === 'courbe').forEach(chargerHist) };
 
 function panneauWidget(){
-  const types = ['bouton','curseur','jauge','valeur','niveau','choix','courbe','couleur','texte','image'];
-  const ajout = types.map(t => el('button', {textContent:'+ ' + t, onclick:() => { choisi = ws.push({t, x:100, y:scrollY|0, w:t === 'bouton' ? 90 : 200, pin:['texte','image'].includes(t) ? '' : 'V1', titre:t}) - 1; maj(); panneauWidget() }}));
+  const ajout = [el('button', {className:'on', textContent:'+ Widget', onclick:bibliotheque})];
   const w = ws[choisi];
-  if (!w) return panneau(el('p', {textContent:'Touchez un widget pour le modifier, ou ajoutez-en un.'}), ...ajout);
+  const p = projets[actif];
+  if (!w) return panneau(champ('Nom du tableau', p, 'nom', 'text', () => { sauver(); menu() }), liste('Largeur de l’espace', p, 'L', ['360','960'], () => { p.L = Number(p.L); maj() }),
+    el('button', {textContent:'Dupliquer', onclick:() => { projets.push({...structuredClone(p), nom:p.nom + ' (copie)'}); sauver(); ouvrir(projets.length - 1) }}),
+    el('button', {textContent:'Supprimer le tableau', onclick:() => { if (projets.length > 1 && confirm('Supprimer ce tableau ?')) { projets.splice(actif, 1); sauver(); ouvrir(0) } }}),
+    el('p', {textContent:'Touchez un widget pour le modifier, ou ajoutez-en un.'}), ...ajout);
   const extra = [];
   if (w.t === 'choix') extra.push(champ('Choix', w, 'choix', 'text', maj));
   if (w.t === 'texte') extra.push(champ('Taille', w, 'taille', 'number', maj));
@@ -246,11 +303,11 @@ function panneauRegles(){
 function panneauOptions(){
   const f = el('input', {type:'file', accept:'.json'});
   f.onchange = async () => {
-    try { const d = JSON.parse(await f.files[0].text()); ws = d.ws; regles = d.regles; theme = d.theme; choisi = null; garder('r4s_regles', regles); couleurs(); maj(); dire('Tableau importé') }
+    try { const d = JSON.parse(await f.files[0].text()); projets = d.projets || [{nom:'Importé', L:360, ws:d.ws}]; projets.forEach(p => p.ws.length); regles = d.regles; theme = d.theme; choisi = null; garder('r4s_regles', regles); couleurs(); sauver(); ouvrir(0); dire('Tableau importé') }
     catch { dire('Fichier invalide') }
   };
   panneau(champ('Fond', theme, 'bg', 'color', couleurs), champ('Couleur principale', theme, 'acc', 'color', couleurs), el('p'),
-    el('button', {textContent:'Exporter le tableau', onclick:() => telecharger('r4-studio.json', JSON.stringify({ws, regles, theme}))}), el('label', {}, 'Importer', f));
+    el('button', {textContent:'Exporter le tableau', onclick:() => telecharger('r4-studio.json', JSON.stringify({projets, regles, theme}))}), el('label', {}, 'Importer', f));
 }
 function couleurs(){
   const r = document.documentElement.style, [R,G,B] = theme.bg.slice(1).match(/../g).map(h => parseInt(h,16));
@@ -270,11 +327,17 @@ $('bEdit').onclick = () => {
   $('bEdit').textContent = edition ? 'Terminer' : 'Modifier';
   dessiner(); edition ? panneauWidget() : $('panel').hidden = true;
 };
-const basculer = (bouton, ouvrir) => $(bouton).onclick = () => { const deja = !$('panel').hidden && $('panel').dataset.p === bouton; $('panel').dataset.p = bouton; deja ? $('panel').hidden = true : ouvrir() };
-basculer('bRules', panneauRegles); basculer('bOpt', panneauOptions);
 
+$('bBle').onclick = connecter;
+$('bAdd').onclick = bibliotheque;
+$('bEdit').onclick = () => {
+  edition = !edition; choisi = null;
+  document.body.classList.toggle('edit', edition);
+  $('bEdit').textContent = edition ? 'Terminer' : 'Modifier';
+  dessiner(); edition ? panneauWidget() : $('panel').hidden = true;
+};
 navigator.serviceWorker?.register('sw.js').catch(() => {});
-couleurs(); dessiner();
+couleurs(); menu(); dessiner();
 </script>
 </body>
 </html>
