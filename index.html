@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>R4 Studio</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#ffffff">
+<style>
+:root{--bg:#ffffff;--ink:#172033;--acc:#2f62e8;--soft:color-mix(in srgb,var(--ink) 8%,var(--bg))}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,sans-serif;padding-bottom:45vh}
+header{position:sticky;top:0;z-index:5;background:var(--bg);display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 12px}
+header b{margin-right:auto;font-size:18px}
+button,select,input,textarea{font:inherit;color:inherit}
+button,select,input[type=text],input[type=number],input[type=url],input[type=password]{background:var(--soft);border:0;border-radius:99px;padding:8px 14px;max-width:100%}
+button{cursor:pointer}.on{background:var(--acc);color:#fff}
+#zone{position:relative;margin:0 auto;width:360px;transform-origin:top center}
+.w{position:absolute;text-align:center}
+.edit .w{outline:1px dashed #9aa4b8;cursor:move;touch-action:none}
+.edit .w>.c{pointer-events:none}.w.sel{outline:2px solid var(--acc)}
+.w small{display:block;opacity:.65;margin-bottom:4px}
+.rond{width:100%;aspect-ratio:1;border-radius:50%;font-size:22px;box-shadow:0 6px 18px #0002;touch-action:none}
+.big{font-size:2.2em;font-weight:300;color:var(--acc)}
+input[type=range]{width:100%;accent-color:var(--acc)}
+.seg{display:flex;background:var(--soft);border-radius:99px;padding:3px}
+.seg button{flex:1;padding:7px 4px;background:none}.seg .on{background:var(--acc)}
+.bar{height:14px;background:var(--soft);border-radius:9px;overflow:hidden}.bar i{display:block;height:100%;background:var(--acc)}
+.w img{width:100%;display:block;border-radius:18px}
+.w canvas,.w svg{width:100%;display:block}
+#panel{position:fixed;left:0;right:0;bottom:0;max-height:44vh;overflow:auto;background:var(--bg);box-shadow:0 -6px 24px #0002;border-radius:20px 20px 0 0;padding:12px 14px calc(12px + env(safe-area-inset-bottom));z-index:6}
+#panel label{display:inline-flex;gap:6px;align-items:center;margin:4px 8px 4px 0}
+#msg{width:100%;font-size:13px;opacity:.7}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <b>R4 Studio</b>
+  <button id="bBle">Connecter</button>
+  <button id="bEdit">Modifier</button>
+  <button id="bRules">Alertes</button>
+  <button id="bOpt">Réglages</button>
+  <span id="msg">Déconnecté</span>
+</header>
+<main id="zone"></main>
+<div id="panel" hidden></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const lire = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d } catch { return d } };
+const garder = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)) } catch { dire('Stockage plein : réduisez les images') } };
+const dire = t => $('msg').textContent = t;
+const el = (tag, props = {}, ...enfants) => { const e = Object.assign(document.createElement(tag), props); e.append(...enfants); return e };
+
+// Tableau de départ (compatible avec le sketch Arduino de l'étape 5)
+let ws = lire('r4s_w', [
+  {t:'texte', x:20, y:0, w:320, titre:'Mon salon'},
+  {t:'jauge', x:70, y:50, w:220, pin:'V6', titre:'Niveau', unit:'%'},
+  {t:'choix', x:30, y:230, w:300, pin:'V7', titre:'Mode', choix:'Manuel,Auto,Éco'},
+  {t:'bouton', x:40, y:320, w:90, pin:'V1', titre:'LED'},
+  {t:'curseur', x:160, y:345, w:170, pin:'V2', titre:'Intensité', max:255},
+  {t:'courbe', x:20, y:450, w:320, pin:'V12', titre:'Tension', unit:'V'}
+]);
+let theme = lire('r4s_theme', {bg:'#ffffff', acc:'#2f62e8'});
+let regles = lire('r4s_regles', []);
+let pont = lire('r4s_pont', {url:'', cle:''});   // jamais exporté
+const val = {};                                  // dernière valeur par broche
+let edition = false, choisi = null;
+
+/* ---------- Historique des courbes (IndexedDB, sans limite fixée) ---------- */
+let db; const hist = {};
+const ouverture = indexedDB.open('r4studio', 1);
+ouverture.onupgradeneeded = () => ouverture.result.createObjectStore('pts', {autoIncrement:true}).createIndex('pin','pin');
+ouverture.onsuccess = () => { db = ouverture.result; navigator.storage?.persist?.(); ws.filter(w => w.t === 'courbe').forEach(chargerHist) };
+const tousLesPoints = (pin, ok) => db.transaction('pts').objectStore('pts').index('pin').getAll(pin).onsuccess = e => ok(e.target.result);
+function chargerHist(w){ if (db) tousLesPoints(w.pin, p => { hist[w.pin] = p.slice(-100).map(x => x.v); dessiner() }) }
+
+/* ---------- Bluetooth ---------- */
+const UUID = n => `6e40000${n}-b5a3-f393-e0a9-e50e24dcca9e`;
+let device, rx, file = Promise.resolve();
+async function connecter(){
+  if (device?.gatt.connected) return device.gatt.disconnect();
+  if (!navigator.bluetooth) return dire('Ouvrez la page en HTTPS dans Chrome ou Edge');
+  try {
+    device = await navigator.bluetooth.requestDevice({filters:[{namePrefix:'ArduinoR4'}], optionalServices:[UUID(1)]});
+    device.addEventListener('gattserverdisconnected', () => { rx = null; dire('Déconnecté'); $('bBle').textContent = 'Connecter' }, {once:true});
+    const s = await (await device.gatt.connect()).getPrimaryService(UUID(1));
+    rx = await s.getCharacteristic(UUID(2));
+    const tx = await s.getCharacteristic(UUID(3));
+    await tx.startNotifications();
+    tx.oncharacteristicvaluechanged = e => recevoir(new TextDecoder().decode(e.target.value).trim());
+    dire('Connecté'); $('bBle').textContent = 'Déconnecter';
+    navigator.wakeLock?.request('screen').catch(() => {});  // garde l'écran allumé
+  } catch (e) { dire('Connexion impossible : ' + e.message) }
+}
+function envoyer(pin, v){
+  val[pin] = String(v);
+  if (!rx) return dire('Non connecté : commande non envoyée');
+  const data = new TextEncoder().encode(`${pin}:${v}`);
+  file = file.then(() => rx.writeValue(data)).catch(e => dire('Envoi échoué : ' + e.message));
+}
+function recevoir(trame){
+  const i = trame.indexOf(':'); if (i < 0) return;
+  const pin = trame.slice(0, i), v = trame.slice(i + 1), n = Number(v);
+  val[pin] = v;
+  if (Number.isFinite(n) && ws.some(w => w.t === 'courbe' && w.pin === pin)) {
+    db?.transaction('pts','readwrite').objectStore('pts').add({pin, v:n, t:Date.now()});
+    (hist[pin] ||= []).push(n); if (hist[pin].length > 100) hist[pin].shift();
+  }
+  verifier(pin, n);
+  if (!edition) dessiner(pin);
+}
+
+/* ---------- Alertes ---------- */
+function verifier(pin, n){
+  for (const r of regles.filter(r => r.pin === pin)) {
+    const vrai = r.op === '>' ? n > r.seuil : n < r.seuil;
+    if (vrai && !r.actif && Date.now() - (r.dernier || 0) > 60000) { r.dernier = Date.now(); agir(r, n) }
+    r.actif = vrai;
+  }
+}
+async function agir(r, n){
+  const texte = `${r.pin} = ${n} (seuil ${r.op} ${r.seuil})`;
+  if (r.type === 'notif') {
+    const reg = await navigator.serviceWorker?.getRegistration();
+    if (Notification.permission === 'granted' && reg) reg.showNotification('Alerte R4', {body:texte});
+    else dire('Alerte (notification indisponible) : ' + texte);
+    return;
+  }
+  try {  // e-mail : on lit la réponse du pont, donc un échec se voit
+    const rep = await (await fetch(pont.url, {method:'POST', body:JSON.stringify({cle:pont.cle, texte})})).json();
+    dire(rep.ok ? 'E-mail envoyé' : 'E-mail refusé : ' + rep.erreur);
+  } catch { dire('E-mail non confirmé : vérifiez l’URL du pont') }
+}
+
+/* ---------- Widgets ---------- */
+function contenu(w){
+  const v = val[w.pin], n = Number(v ?? w.min ?? 0), min = +(w.min ?? 0), max = +(w.max ?? 100);
+  const part = Math.max(0, Math.min(1, (n - min) / (max - min || 1))), u = w.unit || '';
+  const titre = el('small', {textContent:w.titre});
+  const box = el('div', {className:'c'});
+  if (w.t === 'texte') box.append(el('div', {textContent: (w.pin && v !== undefined) ? v : w.titre, style:`font-size:${w.taille||26}px;font-weight:600;white-space:pre-wrap`}));
+  else if (w.t === 'image') box.append(w.src ? el('img', {src:w.src, alt:w.titre, draggable:false}) : el('div', {textContent:'Image : touchez « Modifier » pour en choisir une'}));
+  else if (w.t === 'bouton') box.append(titre, el('button', {className:'rond' + (v === '1' ? ' on' : ''), textContent:v === '1' ? 'On' : 'Off', onclick:() => { envoyer(w.pin, val[w.pin] === '1' ? 0 : 1); dessiner(w.pin) }}));
+  else if (w.t === 'curseur') box.append(titre, el('input', {type:'range', min, max, value:n, onchange:e => envoyer(w.pin, e.target.value)}));
+  else if (w.t === 'valeur') box.append(titre, el('div', {className:'big', textContent:(v ?? '--') + ' ' + u}));
+  else if (w.t === 'niveau') { box.append(titre, el('div', {className:'bar'}, el('i', {style:`width:${part*100}%`})), el('div', {textContent:n + ' ' + u})) }
+  else if (w.t === 'choix') box.append(titre, el('div', {className:'seg'}, ...String(w.choix || 'A,B').split(',').map((c, i) => el('button', {textContent:c, className:Number(v||0) === i ? 'on' : '', onclick:() => { envoyer(w.pin, i); dessiner(w.pin) }}))));
+  else if (w.t === 'couleur') box.append(titre, el('input', {type:'color', value:'#2f62e8', onchange:e => envoyer(w.pin, e.target.value.slice(1).match(/../g).map(h => parseInt(h,16)).join(','))}));
+  else if (w.t === 'jauge') {
+    box.innerHTML = `<svg viewBox="0 0 200 180"><g fill="none" stroke-width="12" stroke-linecap="round"><path pathLength="100" d="M43 157A80 80 0 1 1 157 157" stroke="var(--soft)"/><path pathLength="100" d="M43 157A80 80 0 1 1 157 157" stroke="var(--acc)" stroke-dasharray="${part*100} 200"/></g><text x="100" y="112" text-anchor="middle" font-size="36" fill="var(--ink)"></text></svg>`;
+    box.querySelector('text').textContent = n + u; box.prepend(titre);
+  }
+  else if (w.t === 'courbe') {
+    const p = hist[w.pin] || [], a = Math.min(...p), b = Math.max(...p);
+    const pts = p.map((y, i) => `${i*300/Math.max(1,p.length-1)},${95 - (y-a)/(b-a||1)*90}`).join(' ');
+    const svg = el('div'); svg.innerHTML = `<svg viewBox="0 0 300 100"><polyline points="${pts}" fill="none" stroke="var(--acc)" stroke-width="2"/></svg>`;
+    box.append(titre, svg, el('div', {textContent: p.length ? `${p.at(-1)} ${u}` : 'En attente de mesures'}), el('button', {textContent:'Exporter en CSV', onclick:() => csv(w.pin)}));
+  }
+  return box;
+}
+function dessiner(pin){
+  const z = $('zone');
+  if (!pin) z.replaceChildren();
+  ws.forEach((w, i) => {
+    let d = z.children[i];
+    if (pin && w.pin !== pin) return;
+    if (!d) { d = el('div'); z.append(d); glisser(d, i) }
+    d.className = 'w' + (edition && choisi === i ? ' sel' : '');
+    d.style.cssText = `left:${w.x}px;top:${w.y}px;width:${w.w}px`;
+    d.replaceChildren(contenu(w));
+  });
+  adapter();
+}
+function adapter(){
+  const z = $('zone'), s = Math.min(1.6, (innerWidth - 16) / 360);
+  z.style.transform = `scale(${s})`;
+  z.style.height = Math.max(500, ...ws.map(w => w.y + 260)) + 'px';
+}
+addEventListener('resize', adapter);
+
+// Déplacement libre au doigt ou à la souris, en mode Modifier
+function glisser(d, i){
+  d.onpointerdown = e => {
+    if (!edition) return;
+    d.setPointerCapture(e.pointerId);
+    const w = ws[i], s = Math.min(1.6, (innerWidth - 16) / 360), x0 = w.x, y0 = w.y, px = e.clientX, py = e.clientY;
+    d.onpointermove = m => {
+      w.x = Math.round(Math.max(0, Math.min(360 - w.w, x0 + (m.clientX - px)/s)));
+      w.y = Math.round(Math.max(0, y0 + (m.clientY - py)/s));
+      d.style.left = w.x + 'px'; d.style.top = w.y + 'px';
+    };
+    d.onpointerup = () => { d.onpointermove = null; garder('r4s_w', ws); choisi = i; dessiner(); panneauWidget() };
+  };
+}
+
+/* ---------- Panneaux ---------- */
+function champ(nom, obj, cle, type = 'text', apres){
+  const i = el('input', {type, value:obj[cle] ?? ''});
+  if (type === 'number') i.style.width = '90px';
+  i.onchange = () => { obj[cle] = type === 'number' ? Number(i.value) : i.value; apres?.() };
+  return el('label', {}, nom, i);
+}
+function liste(nom, obj, cle, options, apres){
+  const s = el('select', {}, ...options.map(o => el('option', {value:o, textContent:o})));
+  s.value = obj[cle]; s.onchange = () => { obj[cle] = s.value; apres?.() };
+  return el('label', {}, nom, s);
+}
+const PINS = ['', ...Array.from({length:16}, (_, i) => 'V' + (i + 1))];
+const panneau = (...e) => { $('panel').replaceChildren(...e); $('panel').hidden = false };
+const maj = () => { ws.forEach(w => w.w = Math.max(40, Math.min(360, w.w))); garder('r4s_w', ws); dessiner(); ws.filter(w => w.t === 'courbe').forEach(chargerHist) };
+
+function panneauWidget(){
+  const types = ['bouton','curseur','jauge','valeur','niveau','choix','courbe','couleur','texte','image'];
+  const ajout = types.map(t => el('button', {textContent:'+ ' + t, onclick:() => { choisi = ws.push({t, x:100, y:scrollY|0, w:t === 'bouton' ? 90 : 200, pin:['texte','image'].includes(t) ? '' : 'V1', titre:t}) - 1; maj(); panneauWidget() }}));
+  const w = ws[choisi];
+  if (!w) return panneau(el('p', {textContent:'Touchez un widget pour le modifier, ou ajoutez-en un.'}), ...ajout);
+  const extra = [];
+  if (w.t === 'choix') extra.push(champ('Choix', w, 'choix', 'text', maj));
+  if (w.t === 'texte') extra.push(champ('Taille', w, 'taille', 'number', maj));
+  if (w.t === 'image') { const f = el('input', {type:'file', accept:'image/*'}); f.onchange = () => image(w, f.files[0]); extra.push(f) }
+  else if (['curseur','jauge','niveau'].includes(w.t)) extra.push(champ('Min', w, 'min', 'number', maj), champ('Max', w, 'max', 'number', maj));
+  panneau(champ('Titre ou texte', w, 'titre', 'text', maj), liste('Broche', w, 'pin', PINS, maj), champ('Largeur', w, 'w', 'number', maj), champ('Unité', w, 'unit', 'text', maj), ...extra,
+    el('button', {textContent:'Supprimer', onclick:() => { ws.splice(choisi, 1); choisi = null; maj(); panneauWidget() }}), el('p'), ...ajout);
+}
+// L'image est réduite avant d'être enregistrée
+function image(w, f){
+  if (!f) return;
+  const im = new Image();
+  im.onload = () => {
+    const k = Math.min(1, 600 / im.width), c = el('canvas', {width:im.width*k, height:im.height*k});
+    c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
+    w.src = c.toDataURL('image/webp', .8); maj(); URL.revokeObjectURL(im.src);
+  };
+  im.src = URL.createObjectURL(f);
+}
+function panneauRegles(){
+  const n = {pin:'V6', op:'>', seuil:80, type:'notif'};
+  panneau(el('p', {textContent:'Les alertes fonctionnent seulement tant que l’application reste ouverte et connectée.'}),
+    ...regles.map((r, i) => el('button', {textContent:`${r.pin} ${r.op} ${r.seuil} : ${r.type}  ✕`, onclick:() => { regles.splice(i,1); garder('r4s_regles', regles); panneauRegles() }})),
+    el('p'), liste('Broche', n, 'pin', PINS.slice(1)), liste('Si', n, 'op', ['>','<']), champ('Seuil', n, 'seuil', 'number'), liste('Alors', n, 'type', ['notif','email']),
+    el('button', {className:'on', textContent:'Ajouter l’alerte', onclick:() => { if (n.type === 'notif') Notification.requestPermission(); regles.push(n); garder('r4s_regles', regles); panneauRegles() }}),
+    el('p'), champ('URL du pont e-mail', pont, 'url', 'url', () => garder('r4s_pont', pont)), champ('Clé secrète', pont, 'cle', 'password', () => garder('r4s_pont', pont)));
+}
+function panneauOptions(){
+  const f = el('input', {type:'file', accept:'.json'});
+  f.onchange = async () => {
+    try { const d = JSON.parse(await f.files[0].text()); ws = d.ws; regles = d.regles; theme = d.theme; choisi = null; garder('r4s_regles', regles); couleurs(); maj(); dire('Tableau importé') }
+    catch { dire('Fichier invalide') }
+  };
+  panneau(champ('Fond', theme, 'bg', 'color', couleurs), champ('Couleur principale', theme, 'acc', 'color', couleurs), el('p'),
+    el('button', {textContent:'Exporter le tableau', onclick:() => telecharger('r4-studio.json', JSON.stringify({ws, regles, theme}))}), el('label', {}, 'Importer', f));
+}
+function couleurs(){
+  const r = document.documentElement.style, [R,G,B] = theme.bg.slice(1).match(/../g).map(h => parseInt(h,16));
+  r.setProperty('--bg', theme.bg); r.setProperty('--acc', theme.acc);
+  r.setProperty('--ink', R*.3 + G*.6 + B*.1 > 140 ? '#172033' : '#f4f6fb');   // texte lisible sur tout fond
+  garder('r4s_theme', theme);
+}
+function telecharger(nom, texte){
+  const a = el('a', {href:URL.createObjectURL(new Blob([texte])), download:nom}); a.click();
+}
+const csv = pin => db && tousLesPoints(pin, p => telecharger(pin + '.csv', 'date;valeur\n' + p.map(x => new Date(x.t).toISOString() + ';' + x.v).join('\n')));
+
+$('bBle').onclick = connecter;
+$('bEdit').onclick = () => {
+  edition = !edition; choisi = null;
+  document.body.classList.toggle('edit', edition);
+  $('bEdit').textContent = edition ? 'Terminer' : 'Modifier';
+  dessiner(); edition ? panneauWidget() : $('panel').hidden = true;
+};
+const basculer = (bouton, ouvrir) => $(bouton).onclick = () => { const deja = !$('panel').hidden && $('panel').dataset.p === bouton; $('panel').dataset.p = bouton; deja ? $('panel').hidden = true : ouvrir() };
+basculer('bRules', panneauRegles); basculer('bOpt', panneauOptions);
+
+navigator.serviceWorker?.register('sw.js').catch(() => {});
+couleurs(); dessiner();
+</script>
+</body>
+</html>
